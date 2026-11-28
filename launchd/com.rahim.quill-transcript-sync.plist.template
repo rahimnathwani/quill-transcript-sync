@@ -21,12 +21,13 @@
   <key>WatchPaths</key>
   <array>
     <string>__HOME__/Library/Application Support/Quill/quill.db</string>
+    <string>__HOME__/Library/Application Support/Quill/quill.db-journal</string>
     <string>__HOME__/Library/Application Support/Quill/quill.db-wal</string>
   </array>
   <key>StartInterval</key>
-  <integer>300</integer>
+  <integer>900</integer>
   <key>ThrottleInterval</key>
-  <integer>15</integer>
+  <integer>60</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>ProcessType</key>

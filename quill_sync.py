@@ -29,7 +29,13 @@ UUID_IMPORT_RE = re.compile(
 TERMINAL_TRANSCRIPT_STATES = ("complete", "imported", "fixed")
 
 
-def connect_readonly(db_path: Path, retries: int = 3, delay_s: float = 1.0) -> sqlite3.Connection:
+class DatabaseLockedError(RuntimeError):
+    """Raised when Quill's SQLite database remains locked after retries."""
+
+
+def connect_readonly(
+    db_path: Path, retries: int = 3, delay_s: float = 1.0, timeout_s: float = 5.0
+) -> sqlite3.Connection:
     """Open Quill's SQLite database read-only with retries for transient locks."""
     if not db_path.exists():
         raise FileNotFoundError(f"Quill database not found: {db_path}")
@@ -38,18 +44,22 @@ def connect_readonly(db_path: Path, retries: int = 3, delay_s: float = 1.0) -> s
     last_err: Exception | None = None
     for attempt in range(retries):
         try:
-            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            conn = sqlite3.connect(uri, uri=True, timeout=timeout_s)
             conn.row_factory = sqlite3.Row
             # Trigger a lightweight read to confirm lock availability.
             conn.execute("SELECT 1").fetchone()
             return conn
         except sqlite3.OperationalError as exc:
             last_err = exc
-            if "locked" in str(exc).lower() and attempt < retries - 1:
+            msg = str(exc).lower()
+            is_lock_err = "locked" in msg or "busy" in msg
+            if is_lock_err and attempt < retries - 1:
                 time.sleep(delay_s)
                 continue
+            if is_lock_err:
+                raise DatabaseLockedError(str(exc)) from exc
             raise
-    raise sqlite3.OperationalError(str(last_err))
+    raise DatabaseLockedError(str(last_err))
 
 
 def resolve_output_dir(conn: sqlite3.Connection, cli_output_dir: str | None) -> Path:
@@ -754,6 +764,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{datetime.now().isoformat(timespec='seconds')}] Another sync is already running; exiting.")
             return 0
 
+    prefix = "[dry-run] " if args.dry_run else ""
+    ts = datetime.now().isoformat(timespec="seconds")
+
     try:
         stats = sync_meetings(
             db_path=args.db_path.expanduser(),
@@ -763,13 +776,16 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             verbose=args.verbose,
         )
+    except DatabaseLockedError:
+        print(
+            f"[{ts}] {prefix}Quill database is currently locked; skipping this run and will retry automatically."
+        )
+        return 0
     finally:
         if lock_fh is not None:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             lock_fh.close()
 
-    prefix = "[dry-run] " if args.dry_run else ""
-    ts = datetime.now().isoformat(timespec="seconds")
     print(
         f"[{ts}] {prefix}Quill sync complete: "
         f"{stats['created']} created, {stats['updated']} updated, "

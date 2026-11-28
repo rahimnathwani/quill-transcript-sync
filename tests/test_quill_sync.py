@@ -1,9 +1,12 @@
+import contextlib
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 import sys
 
@@ -300,6 +303,42 @@ class EndToEndSyncTests(unittest.TestCase):
             self.assertFalse(m1_path.exists())
             self.assertTrue((out_dir / f"{date_prefix}Renamed-Title_.md").exists())
             conn.close()
+
+    def test_locked_db_exits_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "quill.db"
+            out_dir = tmp_path / "vault"
+            out_dir.mkdir()
+            state_path = tmp_path / "state.json"
+
+            conn = create_test_db(db_path)
+            conn.isolation_level = None
+            conn.execute("BEGIN EXCLUSIVE")
+            try:
+                orig_connect = quill_sync.connect_readonly
+
+                def fast_connect(p, retries=3, delay_s=1.0, timeout_s=5.0):
+                    return orig_connect(p, retries=1, delay_s=0.0, timeout_s=0.05)
+
+                buf = io.StringIO()
+                with mock.patch.object(quill_sync, "connect_readonly", side_effect=fast_connect):
+                    with contextlib.redirect_stdout(buf):
+                        rc = quill_sync.main(
+                            [
+                                "--db-path",
+                                str(db_path),
+                                "--output-dir",
+                                str(out_dir),
+                                "--state-path",
+                                str(state_path),
+                            ]
+                        )
+                self.assertEqual(rc, 0)
+                self.assertIn("currently locked", buf.getvalue())
+            finally:
+                conn.execute("ROLLBACK")
+                conn.close()
 
 
 if __name__ == "__main__":
