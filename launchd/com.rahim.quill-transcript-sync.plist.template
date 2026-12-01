@@ -18,16 +18,9 @@
     <key>PYTHONUNBUFFERED</key>
     <string>1</string>
   </dict>
-  <key>WatchPaths</key>
-  <array>
-    <string>__HOME__/Library/Application Support/Quill/quill.db</string>
-    <string>__HOME__/Library/Application Support/Quill/quill.db-journal</string>
-    <string>__HOME__/Library/Application Support/Quill/quill.db-wal</string>
-  </array>
+  <!-- Timer only. Do not add WatchPaths on quill.db: every Quill write would trigger a run. -->
   <key>StartInterval</key>
-  <integer>900</integer>
-  <key>ThrottleInterval</key>
-  <integer>60</integer>
+  <integer>300</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>ProcessType</key>

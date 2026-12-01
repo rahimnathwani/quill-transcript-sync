@@ -9,7 +9,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -29,37 +31,85 @@ UUID_IMPORT_RE = re.compile(
 TERMINAL_TRANSCRIPT_STATES = ("complete", "imported", "fixed")
 
 
-class DatabaseLockedError(RuntimeError):
-    """Raised when Quill's SQLite database remains locked after retries."""
+RECORDING_PROCESS_PATTERN = "quill-audioFmtConvert"
 
 
-def connect_readonly(
-    db_path: Path, retries: int = 3, delay_s: float = 1.0, timeout_s: float = 5.0
-) -> sqlite3.Connection:
-    """Open Quill's SQLite database read-only with retries for transient locks."""
+class DatabaseBusyError(RuntimeError):
+    """Raised when Quill is mid-write and no consistent snapshot could be taken."""
+
+
+def is_recording() -> bool:
+    """True while Quill's audio capture helper is running (i.e. a meeting is being recorded)."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/pgrep", "-f", RECORDING_PROCESS_PATTERN],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return result.returncode == 0
+
+
+def _file_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
+def _clone_file(src: Path, dst: Path) -> None:
+    """APFS clone (copy-on-write, instant) with a plain-copy fallback. Takes no SQLite locks."""
+    result = subprocess.run(
+        ["/bin/cp", "-c", str(src), str(dst)], capture_output=True, check=False
+    )
+    if result.returncode != 0:
+        shutil.copyfile(src, dst)
+
+
+def snapshot_db(
+    db_path: Path, snap_dir: Path, retries: int = 3, delay_s: float = 2.0
+) -> Path:
+    """Copy quill.db into snap_dir without touching SQLite's locks, and return the copy's path.
+
+    Reading the live database holds a SHARED lock, which in rollback-journal mode
+    blocks Quill from committing. Quill (Prisma 5.4) does not recover from the
+    resulting timeout: its connection stays stuck in an open transaction and every
+    later write fails, including "stop meeting". So this script never opens the live
+    file with SQLite. It clones the file and only accepts the clone if no write was
+    in progress (no -journal) and the file did not change while it was copied.
+    """
     if not db_path.exists():
         raise FileNotFoundError(f"Quill database not found: {db_path}")
 
-    uri = f"file:{db_path}?mode=ro"
-    last_err: Exception | None = None
+    journal = db_path.with_name(db_path.name + "-journal")
+    wal = db_path.with_name(db_path.name + "-wal")
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    snap_db = snap_dir / db_path.name
+    snap_wal = snap_dir / wal.name
+
     for attempt in range(retries):
-        try:
-            conn = sqlite3.connect(uri, uri=True, timeout=timeout_s)
-            conn.row_factory = sqlite3.Row
-            # Trigger a lightweight read to confirm lock availability.
-            conn.execute("SELECT 1").fetchone()
-            return conn
-        except sqlite3.OperationalError as exc:
-            last_err = exc
-            msg = str(exc).lower()
-            is_lock_err = "locked" in msg or "busy" in msg
-            if is_lock_err and attempt < retries - 1:
-                time.sleep(delay_s)
-                continue
-            if is_lock_err:
-                raise DatabaseLockedError(str(exc)) from exc
-            raise
-    raise DatabaseLockedError(str(last_err))
+        for stale in (snap_db, snap_wal, snap_dir / (db_path.name + "-shm")):
+            stale.unlink(missing_ok=True)
+        if not journal.exists():
+            before = (_file_sig(db_path), _file_sig(wal))
+            _clone_file(db_path, snap_db)
+            if before[1] is not None:
+                _clone_file(wal, snap_wal)
+            after = (_file_sig(db_path), _file_sig(wal))
+            if before == after and not journal.exists():
+                return snap_db
+        if attempt < retries - 1:
+            time.sleep(delay_s)
+
+    raise DatabaseBusyError("Quill is writing to its database")
+
+
+def connect_snapshot(snap_db: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(snap_db))
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def resolve_output_dir(conn: sqlite3.Connection, cli_output_dir: str | None) -> Path:
@@ -487,204 +537,177 @@ def sync_meetings(
         "skipped": 0,
     }
 
-    conn = connect_readonly(db_path)
-    try:
-        dest_dir = output_dir if output_dir is not None else resolve_output_dir(conn, None)
-        if not dry_run:
-            dest_dir.mkdir(parents=True, exist_ok=True)
+    # Snapshot lives next to the state file: same APFS volume as ~/Library, so the
+    # clone is instant and costs no disk space. Removed when the pass ends.
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".snapshot-", dir=state_path.parent) as snap_dir:
+        conn = connect_snapshot(snapshot_db(db_path, Path(snap_dir)))
+        try:
+            return _sync_from_conn(conn, output_dir, state_path, stats, min_words, dry_run, verbose)
+        finally:
+            conn.close()
 
-        replacements = [
-            (row["selection"], row["replacement"])
-            for row in conn.execute("SELECT selection, replacement FROM Replacements")
-        ]
 
-        meetings = conn.execute(
+def _sync_from_conn(
+    conn: sqlite3.Connection,
+    output_dir: Path | None,
+    state_path: Path,
+    stats: dict[str, int],
+    min_words: int,
+    dry_run: bool,
+    verbose: bool,
+) -> dict[str, int]:
+    dest_dir = output_dir if output_dir is not None else resolve_output_dir(conn, None)
+    if not dry_run:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+    replacements = [
+        (row["selection"], row["replacement"])
+        for row in conn.execute("SELECT selection, replacement FROM Replacements")
+    ]
+
+    meetings = conn.execute(
+        """
+        SELECT id, start, end, title, manualTitle, eventTitle, llmTitle,
+               word_count, audio_transcript, transcript_meta, automationsCompletedAt
+        FROM Meeting
+        WHERE deleteDate IS NULL
+          AND (hidden IS NULL OR hidden = 0)
+          AND audio_transcript IS NOT NULL
+          AND length(audio_transcript) > 0
+          AND end IS NOT NULL
+        ORDER BY start ASC, id ASC
+        """
+    ).fetchall()
+
+    state = load_state(state_path)
+    meetings_state: dict[str, dict[str, Any]] = state["meetings"]
+    claimed: dict[str, str] = {
+        meta["filename"]: mid
+        for mid, meta in meetings_state.items()
+        if meta.get("filename")
+    }
+
+    now_ms = int(time.time() * 1000)
+    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    # Build prepared items first so adoption claims run cleanly.
+    prepared: list[dict[str, Any]] = []
+    for row in meetings:
+        row_dict = dict(row)
+        mid = row_dict["id"]
+        t_meta = row_dict.get("transcript_meta")
+        end_ms = row_dict.get("end")
+
+        if (
+            t_meta not in TERMINAL_TRANSCRIPT_STATES
+            and end_ms is not None
+            and (now_ms - int(end_ms)) < 120_000
+        ):
+            stats["skipped"] += 1
+            if verbose:
+                print(f"[skip] {mid}: active/recent non-terminal meeting ({t_meta})")
+            continue
+
+        word_count = row_dict.get("word_count")
+        if word_count is not None and int(word_count) < min_words:
+            stats["skipped"] += 1
+            if verbose:
+                print(f"[skip] {mid}: word_count={word_count} < {min_words}")
+            continue
+
+        speaker_rows = conn.execute(
             """
-            SELECT id, start, end, title, manualTitle, eventTitle, llmTitle,
-                   word_count, audio_transcript, transcript_meta, automationsCompletedAt
-            FROM Meeting
-            WHERE deleteDate IS NULL
-              AND (hidden IS NULL OR hidden = 0)
-              AND audio_transcript IS NOT NULL
-              AND length(audio_transcript) > 0
-              AND end IS NOT NULL
-            ORDER BY start ASC, id ASC
-            """
+            SELECT cm.speaker_id, c.name AS contact_name, cm.suggested_name
+            FROM ContactMeeting cm
+            LEFT JOIN Contact c ON cm.contact_id = c.id
+            WHERE cm.meeting_id = ?
+            ORDER BY cm.rowid ASC
+            """,
+            (mid,),
         ).fetchall()
+        speakers = [dict(s) for s in speaker_rows]
 
-        state = load_state(state_path)
-        meetings_state: dict[str, dict[str, Any]] = state["meetings"]
-        claimed: dict[str, str] = {
-            meta["filename"]: mid
-            for mid, meta in meetings_state.items()
-            if meta.get("filename")
-        }
+        rendered = format_transcript_markdown(
+            row_dict["audio_transcript"], speakers, replacements
+        )
+        if not rendered.strip():
+            stats["skipped"] += 1
+            if verbose:
+                print(f"[skip] {mid}: empty formatted transcript")
+            continue
 
-        now_ms = int(time.time() * 1000)
-        now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+        if word_count is None and len(rendered.split()) < min_words:
+            stats["skipped"] += 1
+            if verbose:
+                print(f"[skip] {mid}: rendered words < {min_words}")
+            continue
 
-        # Build prepared items first so adoption claims run cleanly.
-        prepared: list[dict[str, Any]] = []
-        for row in meetings:
-            row_dict = dict(row)
-            mid = row_dict["id"]
-            t_meta = row_dict.get("transcript_meta")
-            end_ms = row_dict.get("end")
+        title = compute_meeting_title(row_dict)
+        base_filename = build_base_filename(row_dict.get("start"), title)
+        prepared.append(
+            {
+                "id": mid,
+                "start": row_dict.get("start"),
+                "title": title,
+                "base_filename": base_filename,
+                "rendered": rendered,
+                "content_hash": sha256_text(rendered),
+            }
+        )
 
-            if (
-                t_meta not in TERMINAL_TRANSCRIPT_STATES
-                and end_ms is not None
-                and (now_ms - int(end_ms)) < 120_000
-            ):
-                stats["skipped"] += 1
-                if verbose:
-                    print(f"[skip] {mid}: active/recent non-terminal meeting ({t_meta})")
+    # Pass 1: Adopt pre-existing manual exports before creating disambiguated files.
+    adopted_ids: set[str] = set()
+    for item in prepared:
+        mid = item["id"]
+        if mid in meetings_state:
+            continue
+        base = item["base_filename"]
+        if base in claimed:
+            continue
+        disk_path = dest_dir / base
+        if disk_path.exists():
+            try:
+                disk_text = disk_path.read_text(encoding="utf-8")
+            except OSError:
                 continue
+            if content_matches_existing(disk_text, item["rendered"]):
+                claimed[base] = mid
+                adopted_ids.add(mid)
+                disk_hash = sha256_text(disk_text)
+                if disk_hash != item["content_hash"]:
+                    if not dry_run:
+                        atomic_write_text(disk_path, item["rendered"])
+                    stats["updated"] += 1
+                    if verbose:
+                        print(f"[adopt+update] {mid} -> {base}")
+                else:
+                    stats["adopted"] += 1
+                    if verbose:
+                        print(f"[adopt] {mid} -> {base}")
 
-            word_count = row_dict.get("word_count")
-            if word_count is not None and int(word_count) < min_words:
-                stats["skipped"] += 1
-                if verbose:
-                    print(f"[skip] {mid}: word_count={word_count} < {min_words}")
-                continue
-
-            speaker_rows = conn.execute(
-                """
-                SELECT cm.speaker_id, c.name AS contact_name, cm.suggested_name
-                FROM ContactMeeting cm
-                LEFT JOIN Contact c ON cm.contact_id = c.id
-                WHERE cm.meeting_id = ?
-                ORDER BY cm.rowid ASC
-                """,
-                (mid,),
-            ).fetchall()
-            speakers = [dict(s) for s in speaker_rows]
-
-            rendered = format_transcript_markdown(
-                row_dict["audio_transcript"], speakers, replacements
-            )
-            if not rendered.strip():
-                stats["skipped"] += 1
-                if verbose:
-                    print(f"[skip] {mid}: empty formatted transcript")
-                continue
-
-            if word_count is None and len(rendered.split()) < min_words:
-                stats["skipped"] += 1
-                if verbose:
-                    print(f"[skip] {mid}: rendered words < {min_words}")
-                continue
-
-            title = compute_meeting_title(row_dict)
-            base_filename = build_base_filename(row_dict.get("start"), title)
-            prepared.append(
-                {
-                    "id": mid,
-                    "start": row_dict.get("start"),
-                    "title": title,
-                    "base_filename": base_filename,
-                    "rendered": rendered,
-                    "content_hash": sha256_text(rendered),
-                }
-            )
-
-        # Pass 1: Adopt pre-existing manual exports before creating disambiguated files.
-        adopted_ids: set[str] = set()
-        for item in prepared:
-            mid = item["id"]
-            if mid in meetings_state:
-                continue
-            base = item["base_filename"]
-            if base in claimed:
-                continue
-            disk_path = dest_dir / base
-            if disk_path.exists():
-                try:
-                    disk_text = disk_path.read_text(encoding="utf-8")
-                except OSError:
-                    continue
-                if content_matches_existing(disk_text, item["rendered"]):
-                    claimed[base] = mid
-                    adopted_ids.add(mid)
-                    disk_hash = sha256_text(disk_text)
-                    if disk_hash != item["content_hash"]:
-                        if not dry_run:
-                            atomic_write_text(disk_path, item["rendered"])
-                        stats["updated"] += 1
-                        if verbose:
-                            print(f"[adopt+update] {mid} -> {base}")
-                    else:
-                        stats["adopted"] += 1
-                        if verbose:
-                            print(f"[adopt] {mid} -> {base}")
-
-                    meetings_state[mid] = {
-                        "filename": base,
-                        "content_hash": item["content_hash"],
-                        "title": item["title"],
-                        "exported_at": now_iso,
-                    }
-
-        # Pass 2: Handle new exports and updates/renames to tracked meetings.
-        state_changed = bool(adopted_ids)
-        for item in prepared:
-            mid = item["id"]
-            if mid in adopted_ids:
-                continue
-
-            prev = meetings_state.get(mid)
-            if prev is None:
-                target_filename = choose_filename(
-                    mid, item["base_filename"], item["start"], claimed, dest_dir
-                )
-                target_path = dest_dir / target_filename
-                if not dry_run:
-                    atomic_write_text(target_path, item["rendered"])
-                claimed[target_filename] = mid
                 meetings_state[mid] = {
-                    "filename": target_filename,
+                    "filename": base,
                     "content_hash": item["content_hash"],
                     "title": item["title"],
                     "exported_at": now_iso,
                 }
-                stats["created"] += 1
-                state_changed = True
-                if verbose:
-                    print(f"[create] {mid} -> {target_filename}")
-                continue
 
-            old_filename = prev.get("filename")
-            old_hash = prev.get("content_hash")
+    # Pass 2: Handle new exports and updates/renames to tracked meetings.
+    state_changed = bool(adopted_ids)
+    for item in prepared:
+        mid = item["id"]
+        if mid in adopted_ids:
+            continue
+
+        prev = meetings_state.get(mid)
+        if prev is None:
             target_filename = choose_filename(
-                mid,
-                item["base_filename"],
-                item["start"],
-                claimed,
-                dest_dir,
-                current_filename=old_filename,
+                mid, item["base_filename"], item["start"], claimed, dest_dir
             )
             target_path = dest_dir / target_filename
-            needs_rename = bool(old_filename and target_filename != old_filename)
-            needs_write = (
-                item["content_hash"] != old_hash
-                or needs_rename
-                or not target_path.exists()
-            )
-
-            if not needs_write:
-                stats["unchanged"] += 1
-                continue
-
             if not dry_run:
                 atomic_write_text(target_path, item["rendered"])
-                if needs_rename and old_filename:
-                    old_path = dest_dir / old_filename
-                    # Only remove the old file if no other meeting owns it.
-                    if old_path.exists() and claimed.get(old_filename) in (None, mid):
-                        old_path.unlink()
-
-            if old_filename and claimed.get(old_filename) == mid and needs_rename:
-                del claimed[old_filename]
             claimed[target_filename] = mid
             meetings_state[mid] = {
                 "filename": target_filename,
@@ -692,22 +715,65 @@ def sync_meetings(
                 "title": item["title"],
                 "exported_at": now_iso,
             }
+            stats["created"] += 1
             state_changed = True
-            if needs_rename:
-                stats["renamed"] += 1
-                if verbose:
-                    print(f"[rename] {mid}: {old_filename} -> {target_filename}")
-            else:
-                stats["updated"] += 1
-                if verbose:
-                    print(f"[update] {mid} -> {target_filename}")
+            if verbose:
+                print(f"[create] {mid} -> {target_filename}")
+            continue
 
-        if state_changed and not dry_run:
-            save_state(state_path, state)
+        old_filename = prev.get("filename")
+        old_hash = prev.get("content_hash")
+        target_filename = choose_filename(
+            mid,
+            item["base_filename"],
+            item["start"],
+            claimed,
+            dest_dir,
+            current_filename=old_filename,
+        )
+        target_path = dest_dir / target_filename
+        needs_rename = bool(old_filename and target_filename != old_filename)
+        needs_write = (
+            item["content_hash"] != old_hash
+            or needs_rename
+            or not target_path.exists()
+        )
 
-        return stats
-    finally:
-        conn.close()
+        if not needs_write:
+            stats["unchanged"] += 1
+            continue
+
+        if not dry_run:
+            atomic_write_text(target_path, item["rendered"])
+            if needs_rename and old_filename:
+                old_path = dest_dir / old_filename
+                # Only remove the old file if no other meeting owns it.
+                if old_path.exists() and claimed.get(old_filename) in (None, mid):
+                    old_path.unlink()
+
+        if old_filename and claimed.get(old_filename) == mid and needs_rename:
+            del claimed[old_filename]
+        claimed[target_filename] = mid
+        meetings_state[mid] = {
+            "filename": target_filename,
+            "content_hash": item["content_hash"],
+            "title": item["title"],
+            "exported_at": now_iso,
+        }
+        state_changed = True
+        if needs_rename:
+            stats["renamed"] += 1
+            if verbose:
+                print(f"[rename] {mid}: {old_filename} -> {target_filename}")
+        else:
+            stats["updated"] += 1
+            if verbose:
+                print(f"[update] {mid} -> {target_filename}")
+
+    if state_changed and not dry_run:
+        save_state(state_path, state)
+
+    return stats
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -744,6 +810,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Print planned actions without writing files or updating state",
     )
     parser.add_argument(
+        "--during-recording",
+        action="store_true",
+        help="Run even while Quill is recording (default: skip; the meeting isn't exportable yet anyway)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -752,6 +823,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     resolved_output = Path(args.output_dir).expanduser() if args.output_dir else None
+
+    if not args.during_recording and is_recording():
+        print(f"[{datetime.now().isoformat(timespec='seconds')}] Quill is recording; skipping this run.")
+        return 0
 
     lock_fh = None
     if not args.dry_run:
@@ -776,9 +851,9 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             verbose=args.verbose,
         )
-    except DatabaseLockedError:
+    except DatabaseBusyError:
         print(
-            f"[{ts}] {prefix}Quill database is currently locked; skipping this run and will retry automatically."
+            f"[{ts}] {prefix}Quill is writing to its database; skipping this run and will retry automatically."
         )
         return 0
     finally:

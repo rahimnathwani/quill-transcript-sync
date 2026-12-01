@@ -304,41 +304,98 @@ class EndToEndSyncTests(unittest.TestCase):
             self.assertTrue((out_dir / f"{date_prefix}Renamed-Title_.md").exists())
             conn.close()
 
-    def test_locked_db_exits_cleanly(self):
+    def _seed_one_meeting(self, tmp_path: Path) -> tuple[Path, Path, Path]:
+        db_path = tmp_path / "quill.db"
+        out_dir = tmp_path / "vault"
+        out_dir.mkdir()
+        state_path = tmp_path / "state" / "state.json"
+        conn = create_test_db(db_path)
+        start_ms = 1_795_528_855_797
+        conn.execute(
+            """
+            INSERT INTO Meeting (id, start, end, title, manualTitle, word_count, audio_transcript, transcript_meta)
+            VALUES ('m1', ?, ?, 'T', 'T', 60, ?, 'complete')
+            """,
+            (start_ms, start_ms + 60_000, make_transcript(60, None)),
+        )
+        conn.commit()
+        conn.close()
+        return db_path, out_dir, state_path
+
+    def _run_main(self, db_path: Path, out_dir: Path, state_path: Path) -> tuple[int, str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = quill_sync.main(
+                [
+                    "--db-path", str(db_path),
+                    "--output-dir", str(out_dir),
+                    "--state-path", str(state_path),
+                ]
+            )
+        return rc, buf.getvalue()
+
+    def test_never_opens_live_db_and_ignores_its_locks(self):
+        """Quill holding an exclusive lock must not stop us, and we must never open the live file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, out_dir, state_path = self._seed_one_meeting(Path(tmp))
+            holder = sqlite3.connect(db_path, isolation_level=None)
+            holder.execute("BEGIN EXCLUSIVE")
+            real_connect = sqlite3.connect
+            opened: list[str] = []
+
+            def spy_connect(target, *a, **kw):
+                opened.append(str(target))
+                return real_connect(target, *a, **kw)
+
+            try:
+                with mock.patch.object(quill_sync, "is_recording", return_value=False), \
+                        mock.patch.object(quill_sync.sqlite3, "connect", side_effect=spy_connect):
+                    rc, out = self._run_main(db_path, out_dir, state_path)
+            finally:
+                holder.execute("ROLLBACK")
+                holder.close()
+            self.assertEqual(rc, 0)
+            self.assertIn("sync complete: 1 created", out)
+            self.assertTrue(opened)
+            self.assertTrue(all(str(db_path) not in o for o in opened), opened)
+            self.assertEqual(list(state_path.parent.glob(".snapshot-*")), [])
+
+    def test_skips_when_quill_write_in_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, out_dir, state_path = self._seed_one_meeting(Path(tmp))
+            db_path.with_name("quill.db-journal").write_bytes(b"x")
+            with mock.patch.object(quill_sync, "is_recording", return_value=False), \
+                    mock.patch.object(quill_sync.time, "sleep"):
+                rc, out = self._run_main(db_path, out_dir, state_path)
+            self.assertEqual(rc, 0)
+            self.assertIn("writing to its database; skipping", out)
+            self.assertEqual(list(out_dir.iterdir()), [])
+
+    def test_skips_while_recording(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path, out_dir, state_path = self._seed_one_meeting(Path(tmp))
+            with mock.patch.object(quill_sync, "is_recording", return_value=True), \
+                    mock.patch.object(quill_sync, "snapshot_db") as snap:
+                rc, out = self._run_main(db_path, out_dir, state_path)
+            self.assertEqual(rc, 0)
+            self.assertIn("recording; skipping", out)
+            snap.assert_not_called()
+
+    def test_snapshot_includes_uncheckpointed_wal(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            db_path = tmp_path / "quill.db"
-            out_dir = tmp_path / "vault"
-            out_dir.mkdir()
-            state_path = tmp_path / "state.json"
-
-            conn = create_test_db(db_path)
-            conn.isolation_level = None
-            conn.execute("BEGIN EXCLUSIVE")
-            try:
-                orig_connect = quill_sync.connect_readonly
-
-                def fast_connect(p, retries=3, delay_s=1.0, timeout_s=5.0):
-                    return orig_connect(p, retries=1, delay_s=0.0, timeout_s=0.05)
-
-                buf = io.StringIO()
-                with mock.patch.object(quill_sync, "connect_readonly", side_effect=fast_connect):
-                    with contextlib.redirect_stdout(buf):
-                        rc = quill_sync.main(
-                            [
-                                "--db-path",
-                                str(db_path),
-                                "--output-dir",
-                                str(out_dir),
-                                "--state-path",
-                                str(state_path),
-                            ]
-                        )
-                self.assertEqual(rc, 0)
-                self.assertIn("currently locked", buf.getvalue())
-            finally:
-                conn.execute("ROLLBACK")
-                conn.close()
+            db_path = tmp_path / "live.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("CREATE TABLE t (v TEXT)")
+            conn.execute("INSERT INTO t VALUES ('in-wal')")
+            conn.commit()
+            snap = quill_sync.snapshot_db(db_path, tmp_path / "snap")
+            snap_conn = quill_sync.connect_snapshot(snap)
+            self.assertEqual(snap_conn.execute("SELECT v FROM t").fetchone()[0], "in-wal")
+            snap_conn.close()
+            conn.close()
 
 
 if __name__ == "__main__":
